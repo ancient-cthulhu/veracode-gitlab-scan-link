@@ -69,7 +69,34 @@ veracode-upload-scan:
       -filepath target/app.war
 ```
 
-The link is printed in the `veracode-scan-link` job log. Later jobs get it as a variable:
+The job log ends with a summary. Policy scans show the scan link. Sandbox scans show the sandbox name and profile link, plus the scan link once results are ready:
+
+```text
+========================================================================
+  VERACODE POLICY SCAN
+========================================================================
+  App      my-app
+  Build    601 (Scan In Process)
+  Policy   Calculating...
+  Results  https://analysiscenter.veracode.com/auth/index.jsp#StaticOverview:...
+========================================================================
+```
+
+```text
+========================================================================
+  VERACODE SANDBOX SCAN
+========================================================================
+  App      my-app
+  Sandbox  feature-x
+  Build    601 (Scan In Process)
+  Policy   Calculating...
+  Profile  https://analysiscenter.veracode.com/auth/index.jsp#HomeAppProfile:...
+========================================================================
+```
+
+All output variables are in a collapsed "Veracode output variables" section above it. Set `NO_COLOR=1` to drop the colored title.
+
+Later jobs get the link as a variable:
 
 ```yaml
 notify:
@@ -88,7 +115,7 @@ notify:
 | `scan_version_match` | `exact` | `prefix`: match versions starting with `scan_version`, newest wins |
 | `sandbox_name` | `""` | Empty = policy scan |
 | `region` | `commercial` | `commercial`, `eu`, `federal` |
-| `results_wait_minutes` | `0` | Poll for results. Counts against job timeout |
+| `results_wait_minutes` | `0` | Poll for results. Sandbox scans need this for an exact link. Counts against job timeout |
 | `allow_latest_build` | `false` | Use newest build if no version match. Can pick another pipeline's scan |
 | `api_key_id` | `$VERACODE_API_KEY_ID` | Your API ID variable |
 | `api_key_secret` | `$VERACODE_API_KEY_SECRET` | Your API key variable |
@@ -127,13 +154,22 @@ Dotenv variables for later jobs (default prefix), plus `veracode_links.json` art
 
 | Variable | Value |
 |---|---|
-| `VERACODE_RESULTS_URL` | This build's results if ready, else the app profile. Never an older build |
+| `VERACODE_RESULTS_URL` | This build's scan page, else the app profile. Never an older build |
+| `VERACODE_RESULTS_URL_EXACT` | `true` if `VERACODE_RESULTS_URL` is this build, `false` if it fell back to the profile |
 | `VERACODE_APP_PROFILE_URL` | App profile |
 | `VERACODE_LATEST_POLICY_RESULTS_URL` | Latest completed policy scan, may be an older build |
+| `VERACODE_APP_PROFILE_NAME`, `VERACODE_SANDBOX_NAME` | Names as they appear in Veracode |
 | `VERACODE_BUILD_ID`, `VERACODE_APP_ID`, `VERACODE_SANDBOX_ID`, `VERACODE_APP_GUID` | IDs for API calls |
 | `VERACODE_SCAN_STATUS`, `VERACODE_RESULTS_READY`, `VERACODE_POLICY_STATUS` | Status when the job ran |
 
-If the upload job doesn't wait for results (no `-scantimeout`), `VERACODE_RESULTS_URL` is the profile. Set `results_wait_minutes` for the exact build link.
+When the link is exact:
+
+| Scan | In progress | Results ready |
+|---|---|---|
+| Policy | Exact (scan page with progress) | Exact |
+| Sandbox | Profile | Exact |
+
+For an exact sandbox link, set `results_wait_minutes` or let the upload job wait (`-scantimeout`).
 
 ## Setups
 
@@ -263,7 +299,7 @@ Set `image` to one with `requests` and `veracode-api-signing`. The pip install i
 2. `getsandboxlist.do`: finds the sandbox.
 3. `getbuildlist.do`: finds the build by version. Fails if none, so it never links the wrong scan.
 4. `getbuildinfo.do`: checks `results_ready`, optionally polls.
-5. `summaryreport.do`: builds the exact build link. On failure, links the profile.
+5. Link: policy scans use the Applications API `scan_url` when its build ID matches, even mid-scan. Otherwise `summaryreport.do` once results are ready. Otherwise the profile.
 
 GET calls retry on HTTP 429 and 5xx.
 

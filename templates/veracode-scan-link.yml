@@ -214,7 +214,7 @@ spec:
           latest_url = client.deep_link + app["results_url"] if app.get("results_url") else ""
 
           # 2. Sandbox (XML), sandbox scans only
-          sandbox_id = ""
+          sandbox_id, sb = "", {}
           if sandbox_name:
               sandboxes = find_all(client.xml("5.0/getsandboxlist.do", app_id=app_id), "sandbox")
               sb = pick(sandboxes, sandbox_name, lambda s: s.get("sandbox_name"), "Sandbox")
@@ -259,33 +259,48 @@ spec:
               print(f"Build {build_id}: {status}, waiting {poll_sec}s")
               sleep(poll_sec)
 
-          # 5. Build-specific link needs analysis ids from the summary report.
-          # Not ready (or report unavailable): link the profile, never an older build's results.
-          results_url = profile_url
+          # 5. Link to this build, never an older one:
+          #    a) Policy scans: the Applications API STATIC scan_url, if its build ID is this build.
+          #       Available while the scan is still running.
+          #    b) Results ready: IDs from the summary report.
+          #    c) Otherwise the app profile.
+          results_url, exact = profile_url, False
+          if not sandbox_name:
+              for scan in app.get("scans") or []:
+                  frag = scan.get("scan_url") or ""
+                  parts = frag.split(":")  # StaticOverview:<acct>:<app>:<build>:<analysis>:<static_au>
+                  if scan.get("scan_type") == "STATIC" and len(parts) > 3 and parts[3] == str(build_id):
+                      results_url, exact = client.deep_link + frag, True
+                      break
           if ready:
               try:
                   sr = client.xml("4.0/summaryreport.do", build_id=build_id)
               except (ResolveError, requests.RequestException, ET.ParseError) as e:
-                  print(f"WARNING: summary report unavailable, linking the profile instead: {e}")
+                  print(f"WARNING: summary report unavailable: {e}")
               else:
                   account_id = sr.get("account_id", account_id)
                   policy_status = sr.get("policy_compliance_status", policy_status)
-                  # Fragment layout per Veracode Community:
-                  # <acct>:<app>:<build>:<analysis>:<static_au>:<dynamic_au>:<manual_au>:::<sandbox>
-                  results_url = (f"{client.deep_link}ViewReportsDetailedReport:{account_id}:{app_id}:"
-                                 f"{build_id}:{sr.get('analysis_id', '')}:"
-                                 f"{sr.get('static_analysis_unit_id', '')}:::::{sandbox_id}")
+                  if not exact:
+                      # Fragment layout per Veracode Community:
+                      # <acct>:<app>:<build>:<analysis>:<static_au>:<dynamic_au>:<manual_au>:::<sandbox>
+                      results_url = (f"{client.deep_link}ViewReportsDetailedReport:{account_id}:{app_id}:"
+                                     f"{build_id}:{sr.get('analysis_id', '')}:"
+                                     f"{sr.get('static_analysis_unit_id', '')}:::::{sandbox_id}")
+                      exact = True
 
           return {
               "VERACODE_SCAN_TYPE": "sandbox" if sandbox_name else "policy",
               "VERACODE_APP_ID": app_id,
               "VERACODE_APP_GUID": app.get("guid", ""),
               "VERACODE_SANDBOX_ID": sandbox_id,
+              "VERACODE_SANDBOX_NAME": sb.get("sandbox_name", sandbox_name) if sandbox_id else "",
+              "VERACODE_APP_PROFILE_NAME": app.get("profile", {}).get("name", app_name),
               "VERACODE_BUILD_ID": build_id,
               "VERACODE_SCAN_STATUS": status,
               "VERACODE_RESULTS_READY": str(ready).lower(),
               "VERACODE_POLICY_STATUS": policy_status,
               "VERACODE_RESULTS_URL": results_url,
+              "VERACODE_RESULTS_URL_EXACT": str(exact).lower(),
               "VERACODE_APP_PROFILE_URL": profile_url,
               "VERACODE_LATEST_POLICY_RESULTS_URL": latest_url,
           }
@@ -344,6 +359,41 @@ spec:
           return args
 
 
+      def summary(out, prefix, color=True):
+          """Readable block for the job log. Policy: scan link. Sandbox: sandbox name + profile."""
+          g = lambda k: out.get(prefix + k, "")
+          sandbox, exact = g("SANDBOX_NAME"), g("RESULTS_URL_EXACT") == "true"
+          rows = [("App", g("APP_PROFILE_NAME"))]
+          if sandbox:
+              rows.append(("Sandbox", sandbox))
+          rows.append(("Build", f"{g('BUILD_ID')} ({g('SCAN_STATUS')})"))
+          if g("POLICY_STATUS"):
+              rows.append(("Policy", g("POLICY_STATUS")))
+          if sandbox:
+              rows.append(("Profile", g("APP_PROFILE_URL")))
+              if exact:
+                  rows.append(("Results", g("RESULTS_URL")))
+          elif exact:
+              rows.append(("Results", g("RESULTS_URL")))
+          else:
+              rows.append(("Profile", g("APP_PROFILE_URL")))
+              rows.append(("Note", "scan link not available yet"))
+          title = f"VERACODE {'SANDBOX' if sandbox else 'POLICY'} SCAN"
+          on, off = ("\033[1;32m", "\033[0m") if color else ("", "")
+          rule = "=" * 72
+          return "\n".join(["", rule, f"  {on}{title}{off}", rule]
+                           + [f"  {k:<8} {v}" for k, v in rows] + [rule, ""])
+
+
+      def details(out):
+          """All output variables in a collapsed GitLab log section."""
+          ts = int(time.time())
+          lines = [f"\033[0Ksection_start:{ts}:veracode_details[collapsed=true]\r\033[0KVeracode output variables"]
+          lines += [f"{k:34} {v}" for k, v in out.items()]
+          lines.append(f"\033[0Ksection_end:{ts}:veracode_details\r\033[0K")
+          return "\n".join(lines)
+
+
       def main(argv=None):
           args = parse_args(argv)
           env = os.environ.get
@@ -364,8 +414,8 @@ spec:
               sys.exit(f"ERROR: {e}")
           out = with_prefix(out, args.output_prefix)
           write_outputs(out)
-          for k, v in out.items():
-              print(f"{k:32} {v}")
+          print(details(out))
+          print(summary(out, args.output_prefix, color=not os.environ.get("NO_COLOR")))
 
 
       if __name__ == "__main__":
