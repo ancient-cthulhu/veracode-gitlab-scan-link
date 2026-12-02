@@ -1,0 +1,377 @@
+# Veracode scan link: resolves the Veracode Platform link for the build an
+# Upload and Scan job just submitted (policy or sandbox scan).
+# The resolver script is embedded below because components must be self-contained.
+# Usage and inputs: see README.md
+spec:
+  inputs:
+    upload_job:
+      description: Name of your Upload and Scan job in the same pipeline.
+    app_name:
+      description: Exact Veracode application profile name the upload job used (-appname). CI variables allowed.
+    scan_version:
+      description: The -version value the upload job passed. CI variables allowed, e.g. $CI_PIPELINE_ID.
+    sandbox_name:
+      default: ""
+      description: Sandbox name the upload job used. Empty means policy scan.
+    region:
+      default: commercial
+      options: [commercial, eu, federal]
+      description: Veracode region of your account.
+    results_wait_minutes:
+      type: number
+      default: 0
+      description: Minutes to poll for results. Use when the upload job does not wait (-scantimeout).
+    allow_latest_build:
+      type: boolean
+      default: false
+      description: Use the newest build if no build matches scan_version.
+    api_key_id:
+      default: $VERACODE_API_KEY_ID
+      description: Reference to the CI variable holding the Veracode API ID.
+    api_key_secret:
+      default: $VERACODE_API_KEY_SECRET
+      description: Reference to the CI variable holding the Veracode API secret.
+    output_prefix:
+      default: VERACODE_
+      regex: ^[A-Za-z_][A-Za-z0-9_]*$
+      description: Prefix for output variables. Change it if you include the component twice.
+    job_name:
+      default: veracode-scan-link
+      description: Name of the job this component adds.
+    stage:
+      default: test
+      description: Stage for the job. Must exist in your pipeline.
+    upload_job_optional:
+      type: boolean
+      default: false
+      description: Set true if the upload job does not run in every pipeline.
+    rules:
+      type: array
+      default:
+        - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+          when: never
+        - when: always
+      description: >-
+        Job rules. Pass the same rules as your upload job. Default matches a job with no rules
+        (no MR pipelines) and uses when always, so the link resolves even if the scan fails policy.
+    allow_failure:
+      type: boolean
+      default: false
+      description: Set true so a Veracode API outage does not fail the pipeline.
+    image:
+      default: python:3.12-slim
+      description: Image with python3 3.10+. Preinstall requests and veracode-api-signing for offline runners.
+---
+"$[[ inputs.job_name ]]":
+  stage: $[[ inputs.stage ]]
+  image: $[[ inputs.image ]]
+  needs:
+    - job: $[[ inputs.upload_job ]]
+      artifacts: false
+      optional: $[[ inputs.upload_job_optional ]]
+  rules: $[[ inputs.rules ]]
+  allow_failure: $[[ inputs.allow_failure ]]
+  variables:
+    VSL_APP_NAME: "$[[ inputs.app_name ]]"
+    VSL_SCAN_VERSION: "$[[ inputs.scan_version ]]"
+    VSL_SANDBOX_NAME: "$[[ inputs.sandbox_name ]]"
+    VSL_REGION: "$[[ inputs.region ]]"
+    VSL_WAIT_MINUTES: "$[[ inputs.results_wait_minutes ]]"
+    VSL_ALLOW_LATEST_BUILD: "$[[ inputs.allow_latest_build ]]"
+    VSL_OUTPUT_PREFIX: "$[[ inputs.output_prefix ]]"
+    VSL_API_KEY_ID: "$[[ inputs.api_key_id ]]"
+    VSL_API_KEY_SECRET: "$[[ inputs.api_key_secret ]]"
+  script:
+    - >-
+      python3 -c "import requests, veracode_api_signing" 2>/dev/null ||
+      python3 -m pip install --quiet --disable-pip-version-check
+      "requests>=2.32,<3" "urllib3>=1.26,<3" "veracode-api-signing>=26.5,<28"
+    - VSL_SCRIPT="${TMPDIR:-/tmp}/veracode_resolve_link_${CI_JOB_ID:-local}.py"
+    - |
+      cat > "$VSL_SCRIPT" <<'VSL_EOF'
+      #!/usr/bin/env python3
+      """
+      Resolve Veracode Platform links for the Upload and Scan build that the previous
+      pipeline job submitted (policy scan or sandbox scan).
+
+      Options come from CLI args, falling back to env vars (see --help).
+      Credentials come from env only: VSL_API_KEY_ID / VSL_API_KEY_SECRET, else
+      VERACODE_API_KEY_ID / VERACODE_API_KEY_SECRET.
+
+      Outputs (current dir):
+        veracode_links.env   dotenv report for downstream jobs
+        veracode_links.json  same data as JSON
+      """
+      import argparse
+      import json
+      import os
+      import re
+      import sys
+      import time
+      import xml.etree.ElementTree as ET
+
+      import requests
+      from requests.adapters import HTTPAdapter
+      from urllib3.util.retry import Retry
+      from veracode_api_signing.plugin_requests import RequestsAuthPluginVeracodeHMAC
+
+      # https://docs.veracode.com/r/Region_Domains_for_Veracode_APIs
+      REGIONS = {
+          "commercial": ("https://analysiscenter.veracode.com", "https://api.veracode.com"),
+          "eu": ("https://analysiscenter.veracode.eu", "https://api.veracode.eu"),
+          "federal": ("https://analysiscenter.veracode.us", "https://api.veracode.us"),
+      }
+
+
+      class ResolveError(Exception):
+          pass
+
+
+      def local(tag):
+          return tag.rsplit("}", 1)[-1]
+
+
+      def find_all(root, name):
+          return [e for e in root.iter() if local(e.tag) == name]
+
+
+      def newest(builds):
+          return max(builds, key=lambda b: int(b.get("build_id") or 0))
+
+
+      def pick(items, name, key, what):
+          """Exact name match, else a unique case-insensitive match."""
+          exact = [i for i in items if key(i) == name]
+          if exact:
+              return exact[0]
+          loose = [i for i in items if (key(i) or "").casefold() == name.casefold()]
+          if len(loose) == 1:
+              print(f"WARNING: {what} '{name}' matched '{key(loose[0])}' ignoring case")
+              return loose[0]
+          if len(loose) > 1:
+              raise ResolveError(f"{what} '{name}' is ambiguous ignoring case; use the exact name")
+          return None
+
+
+      def usable(value):
+          """Treat empty or unexpanded '$VAR' references as unset."""
+          return value if value and not value.startswith("$") else None
+
+
+      class Client:
+          def __init__(self, region, api_key_id=None, api_key_secret=None):
+              if region not in REGIONS:
+                  raise ResolveError(f"Unknown region '{region}' (use {', '.join(REGIONS)})")
+              self.ui, self.api = REGIONS[region]
+              self.deep_link = f"{self.ui}/auth/index.jsp#"
+              self.s = requests.Session()
+              # GET only: retry rate limits and transient server errors with backoff
+              retry = Retry(total=5, backoff_factor=2, status_forcelist=(429, 500, 502, 503, 504),
+                            allowed_methods=frozenset({"GET"}), respect_retry_after_header=True)
+              self.s.mount("https://", HTTPAdapter(max_retries=retry))
+              if api_key_id and api_key_secret:
+                  self.s.auth = RequestsAuthPluginVeracodeHMAC(api_key_id=api_key_id,
+                                                               api_key_secret=api_key_secret)
+              else:  # plugin falls back to its own env vars / credentials file
+                  self.s.auth = RequestsAuthPluginVeracodeHMAC()
+              self.s.headers["User-Agent"] = "veracode-gitlab-scan-link"
+
+          def xml(self, path, **params):
+              r = self.s.get(f"{self.ui}/api/{path}", params=params, timeout=120)
+              r.raise_for_status()
+              root = ET.fromstring(r.content)
+              if local(root.tag) == "error":
+                  raise ResolveError(f"{path}: {(root.text or '').strip()}")
+              return root
+
+          def rest(self, path, **params):
+              r = self.s.get(f"{self.api}{path}", params=params, timeout=120)
+              r.raise_for_status()
+              return r.json()
+
+
+      def resolve(client, app_name, sandbox_name="", version="", wait_min=0, poll_sec=60,
+                  allow_latest=False, sleep=time.sleep, now=time.time):
+          # 1. App profile (REST). Name filter is a substring match, so page through and match.
+          apps, page = [], 0
+          while True:
+              data = client.rest("/appsec/v1/applications", name=app_name, size=100, page=page)
+              apps += data.get("_embedded", {}).get("applications", [])
+              total_pages = data.get("page", {}).get("total_pages", 1) or 1
+              page += 1
+              if page >= total_pages or page >= 50:
+                  break
+          app = pick(apps, app_name, lambda a: a.get("profile", {}).get("name"), "Application profile")
+          if not app:
+              raise ResolveError(f"Application profile '{app_name}' not found")
+          app_id = str(app["id"])  # legacy id used by the XML APIs
+          profile_url = client.deep_link + app["app_profile_url"] if app.get("app_profile_url") else ""
+          latest_url = client.deep_link + app["results_url"] if app.get("results_url") else ""
+
+          # 2. Sandbox (XML), sandbox scans only
+          sandbox_id = ""
+          if sandbox_name:
+              sandboxes = find_all(client.xml("5.0/getsandboxlist.do", app_id=app_id), "sandbox")
+              sb = pick(sandboxes, sandbox_name, lambda s: s.get("sandbox_name"), "Sandbox")
+              if sb is None:
+                  raise ResolveError(f"Sandbox '{sandbox_name}' not found in '{app_name}'")
+              sandbox_id = sb.get("sandbox_id", "")
+          scope = {"sandbox_id": sandbox_id} if sandbox_id else {}
+
+          # 3. Build matching the version the upload job used
+          builds = find_all(client.xml("5.0/getbuildlist.do", app_id=app_id, **scope), "build")
+          if not builds:
+              raise ResolveError("No builds found for this profile/sandbox")
+          matches = [b for b in builds if version and b.get("version") == version]
+          if matches:
+              build = newest(matches)
+          elif allow_latest or not version:
+              build = newest(builds)
+              print(f"WARNING: no build with version '{version}', using newest build {build.get('build_id')}")
+          else:
+              raise ResolveError(f"No build with version '{version}'. "
+                                 "Set VERACODE_ALLOW_LATEST_BUILD=true to use the newest build.")
+          build_id = build.get("build_id")
+
+          # 4. Build status, optionally wait for results
+          deadline = now() + wait_min * 60
+          while True:
+              info = client.xml("5.0/getbuildinfo.do", app_id=app_id, build_id=build_id, **scope)
+              account_id = info.get("account_id", "")
+              found = find_all(info, "build")
+              if not found:
+                  raise ResolveError(f"getbuildinfo.do returned no build for build_id {build_id}")
+              b = found[0]
+              au = find_all(info, "analysis_unit")
+              status = au[0].get("status", "unknown") if au else "unknown"
+              ready = b.get("results_ready") == "true"
+              policy_status = b.get("policy_compliance_status", "")
+              if ready or now() >= deadline:
+                  break
+              print(f"Build {build_id}: {status}, waiting {poll_sec}s")
+              sleep(poll_sec)
+
+          # 5. Build-specific link needs analysis ids from the summary report.
+          # Not ready (or report unavailable): link the profile, never an older build's results.
+          results_url = profile_url
+          if ready:
+              try:
+                  sr = client.xml("4.0/summaryreport.do", build_id=build_id)
+              except (ResolveError, requests.RequestException, ET.ParseError) as e:
+                  print(f"WARNING: summary report unavailable, linking the profile instead: {e}")
+              else:
+                  account_id = sr.get("account_id", account_id)
+                  policy_status = sr.get("policy_compliance_status", policy_status)
+                  # Fragment layout per Veracode Community:
+                  # <acct>:<app>:<build>:<analysis>:<static_au>:<dynamic_au>:<manual_au>:::<sandbox>
+                  results_url = (f"{client.deep_link}ViewReportsDetailedReport:{account_id}:{app_id}:"
+                                 f"{build_id}:{sr.get('analysis_id', '')}:"
+                                 f"{sr.get('static_analysis_unit_id', '')}:::::{sandbox_id}")
+
+          return {
+              "VERACODE_SCAN_TYPE": "sandbox" if sandbox_name else "policy",
+              "VERACODE_APP_ID": app_id,
+              "VERACODE_APP_GUID": app.get("guid", ""),
+              "VERACODE_SANDBOX_ID": sandbox_id,
+              "VERACODE_BUILD_ID": build_id,
+              "VERACODE_SCAN_STATUS": status,
+              "VERACODE_RESULTS_READY": str(ready).lower(),
+              "VERACODE_POLICY_STATUS": policy_status,
+              "VERACODE_RESULTS_URL": results_url,
+              "VERACODE_APP_PROFILE_URL": profile_url,
+              "VERACODE_LATEST_POLICY_RESULTS_URL": latest_url,
+          }
+
+
+      def with_prefix(out, prefix):
+          return {prefix + k[len("VERACODE_"):]: v for k, v in out.items()}
+
+
+      def write_outputs(out, env_path="veracode_links.env", json_path="veracode_links.json"):
+          # GitLab dotenv: no blank lines, no quotes, single-line values
+          with open(env_path, "w", encoding="utf-8") as f:
+              f.write("\n".join(f"{k}={v}" for k, v in out.items() if v) + "\n")
+          with open(json_path, "w", encoding="utf-8") as f:
+              json.dump(out, f, indent=2)
+
+
+      def truthy(value):
+          return str(value).strip().lower() in ("1", "true", "yes")
+
+
+      def parse_args(argv=None):
+          env = os.environ.get
+          p = argparse.ArgumentParser(description="Resolve the Veracode Platform link for an Upload and Scan build.")
+          p.add_argument("--app-name", default=env("VERACODE_APP_NAME", ""),
+                         help="exact application profile name (env VERACODE_APP_NAME)")
+          p.add_argument("--sandbox-name", default=env("VERACODE_SANDBOX_NAME", ""),
+                         help="sandbox name, empty = policy scan (env VERACODE_SANDBOX_NAME)")
+          p.add_argument("--scan-version", default=env("VERACODE_SCAN_VERSION", ""),
+                         help="-version passed to uploadandscan (env VERACODE_SCAN_VERSION)")
+          p.add_argument("--region", default=env("VERACODE_REGION", "commercial"),
+                         help="commercial | eu | federal (env VERACODE_REGION)")
+          p.add_argument("--wait-minutes", type=int, default=env("VERACODE_RESULTS_WAIT_MINUTES", "0"),
+                         help="poll until results are ready (env VERACODE_RESULTS_WAIT_MINUTES)")
+          p.add_argument("--poll-seconds", type=int, default=env("VERACODE_POLL_SECONDS", "60"),
+                         help="poll interval (env VERACODE_POLL_SECONDS)")
+          p.add_argument("--allow-latest-build", default=env("VERACODE_ALLOW_LATEST_BUILD", "false"),
+                         help="true = use newest build if version not found (env VERACODE_ALLOW_LATEST_BUILD)")
+          p.add_argument("--output-prefix", default=env("VERACODE_OUTPUT_PREFIX", "VERACODE_"),
+                         help="prefix for output variable names (default VERACODE_)")
+          args = p.parse_args(argv)
+          args.app_name = args.app_name.strip()
+          args.sandbox_name = args.sandbox_name.strip()
+          args.scan_version = args.scan_version.strip()
+          args.region = args.region.strip().lower()
+          args.allow_latest_build = truthy(args.allow_latest_build)
+          if not args.app_name:
+              p.error("--app-name is required")
+          if args.wait_minutes < 0 or args.poll_seconds < 1:
+              p.error("--wait-minutes must be >= 0 and --poll-seconds >= 1")
+          if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", args.output_prefix):
+              p.error("--output-prefix must be letters, digits and underscores")
+          return args
+
+
+      def main(argv=None):
+          args = parse_args(argv)
+          env = os.environ.get
+          try:
+              out = resolve(
+                  Client(args.region,
+                         usable(env("VSL_API_KEY_ID")) or usable(env("VERACODE_API_KEY_ID")),
+                         usable(env("VSL_API_KEY_SECRET")) or usable(env("VERACODE_API_KEY_SECRET"))),
+                  app_name=args.app_name,
+                  sandbox_name=args.sandbox_name,
+                  version=args.scan_version,
+                  wait_min=args.wait_minutes,
+                  poll_sec=args.poll_seconds,
+                  allow_latest=args.allow_latest_build,
+              )
+          except (ResolveError, requests.RequestException, ET.ParseError) as e:
+              sys.exit(f"ERROR: {e}")
+          out = with_prefix(out, args.output_prefix)
+          write_outputs(out)
+          for k, v in out.items():
+              print(f"{k:32} {v}")
+
+
+      if __name__ == "__main__":
+          main()
+      VSL_EOF
+    - >-
+      python3 "$VSL_SCRIPT"
+      --app-name "$VSL_APP_NAME"
+      --scan-version "$VSL_SCAN_VERSION"
+      --sandbox-name "$VSL_SANDBOX_NAME"
+      --region "$VSL_REGION"
+      --wait-minutes "$VSL_WAIT_MINUTES"
+      --allow-latest-build "$VSL_ALLOW_LATEST_BUILD"
+      --output-prefix "$VSL_OUTPUT_PREFIX"
+  artifacts:
+    when: always
+    reports:
+      dotenv: veracode_links.env
+    paths:
+      - veracode_links.json
+    expire_in: 30 days
