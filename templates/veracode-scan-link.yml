@@ -21,6 +21,10 @@ spec:
       type: number
       default: 0
       description: Minutes to poll for results. Use when the upload job does not wait (-scantimeout).
+    scan_version_match:
+      default: exact
+      options: [exact, prefix]
+      description: prefix matches builds whose version starts with scan_version (newest wins). Use when the upload job appends a value this job cannot know, such as its own CI_JOB_ID.
     allow_latest_build:
       type: boolean
       default: false
@@ -78,6 +82,7 @@ spec:
     VSL_REGION: "$[[ inputs.region ]]"
     VSL_WAIT_MINUTES: "$[[ inputs.results_wait_minutes ]]"
     VSL_ALLOW_LATEST_BUILD: "$[[ inputs.allow_latest_build ]]"
+    VSL_VERSION_MATCH: "$[[ inputs.scan_version_match ]]"
     VSL_OUTPUT_PREFIX: "$[[ inputs.output_prefix ]]"
     VSL_API_KEY_ID: "$[[ inputs.api_key_id ]]"
     VSL_API_KEY_SECRET: "$[[ inputs.api_key_secret ]]"
@@ -191,7 +196,7 @@ spec:
 
 
       def resolve(client, app_name, sandbox_name="", version="", wait_min=0, poll_sec=60,
-                  allow_latest=False, sleep=time.sleep, now=time.time):
+                  allow_latest=False, sleep=time.sleep, now=time.time, version_match="exact"):
           # 1. App profile (REST). Name filter is a substring match, so page through and match.
           apps, page = [], 0
           while True:
@@ -222,15 +227,18 @@ spec:
           builds = find_all(client.xml("5.0/getbuildlist.do", app_id=app_id, **scope), "build")
           if not builds:
               raise ResolveError("No builds found for this profile/sandbox")
-          matches = [b for b in builds if version and b.get("version") == version]
+          if version_match == "prefix":
+              matches = [b for b in builds if version and (b.get("version") or "").startswith(version)]
+          else:
+              matches = [b for b in builds if version and b.get("version") == version]
           if matches:
               build = newest(matches)
           elif allow_latest or not version:
               build = newest(builds)
               print(f"WARNING: no build with version '{version}', using newest build {build.get('build_id')}")
           else:
-              raise ResolveError(f"No build with version '{version}'. "
-                                 "Set VERACODE_ALLOW_LATEST_BUILD=true to use the newest build.")
+              raise ResolveError(f"No build with version '{version}' ({version_match} match). "
+                                 "Check scan_version, or set scan_version_match / allow_latest_build.")
           build_id = build.get("build_id")
 
           # 4. Build status, optionally wait for results
@@ -316,6 +324,9 @@ spec:
                          help="poll interval (env VERACODE_POLL_SECONDS)")
           p.add_argument("--allow-latest-build", default=env("VERACODE_ALLOW_LATEST_BUILD", "false"),
                          help="true = use newest build if version not found (env VERACODE_ALLOW_LATEST_BUILD)")
+          p.add_argument("--version-match", default=env("VERACODE_VERSION_MATCH", "exact"),
+                         choices=["exact", "prefix"],
+                         help="exact or prefix match on --scan-version (env VERACODE_VERSION_MATCH)")
           p.add_argument("--output-prefix", default=env("VERACODE_OUTPUT_PREFIX", "VERACODE_"),
                          help="prefix for output variable names (default VERACODE_)")
           args = p.parse_args(argv)
@@ -347,6 +358,7 @@ spec:
                   wait_min=args.wait_minutes,
                   poll_sec=args.poll_seconds,
                   allow_latest=args.allow_latest_build,
+                  version_match=args.version_match,
               )
           except (ResolveError, requests.RequestException, ET.ParseError) as e:
               sys.exit(f"ERROR: {e}")
@@ -367,6 +379,7 @@ spec:
       --region "$VSL_REGION"
       --wait-minutes "$VSL_WAIT_MINUTES"
       --allow-latest-build "$VSL_ALLOW_LATEST_BUILD"
+      --version-match "$VSL_VERSION_MATCH"
       --output-prefix "$VSL_OUTPUT_PREFIX"
   artifacts:
     when: always
