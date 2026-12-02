@@ -1,4 +1,4 @@
-# veracode-gitlab-scan-link
+# Veracode GitLab Upload and Scan link
 
 GitLab CI/CD component. Add it after your Veracode Upload and Scan job and it resolves the Veracode Platform link for the build that job just submitted. Works for policy and sandbox scans.
 
